@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""Idle and high-context compaction for Orca-managed Antigravity sessions.
+
+Monitors open `antigravity` chat sessions via `orca agent list --json`, maps each
+`orcaSessionId` to its native Antigravity `conversationId` and `accountHome` in
+Orca's read-only `agent-session-domain.db`, and reads Antigravity's native
+`transcript.jsonl` to inspect token usage and compaction state.
+
+Triggers native `/compact` through `orca agent send` + `orca agent wait`, so
+compaction goes through Orca's own message queue and never collides with a
+concurrent user turn in the same session.
+
+Defaults (override via env or CLI flags):
+  - ORCA_COMPACT_MIN_TOKENS=80000        (idle compaction threshold)
+  - ORCA_COMPACT_IMMEDIATE_TOKENS=175000 (end-of-turn compaction threshold)
+  - ORCA_COMPACT_MIN_IDLE_SEC=300        (5 min)
+  - ORCA_COMPACT_MAX_IDLE_SEC=3600       (60 min cap; 0 disables)
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STATE_DIR = Path(
+    os.environ.get("XDG_STATE_HOME", HOME / ".local/state")
+) / "orca-antigravity-idle-compact"
+STATE_FILE = STATE_DIR / "state.json"
+LOCK_FILE = STATE_DIR / "lock"
+
+DEFAULT_MIN_TOKENS = int(os.environ.get("ORCA_COMPACT_MIN_TOKENS", "80000"))
+DEFAULT_IMMEDIATE_TOKENS = int(os.environ.get("ORCA_COMPACT_IMMEDIATE_TOKENS", "175000"))
+DEFAULT_MIN_IDLE_SEC = int(os.environ.get("ORCA_COMPACT_MIN_IDLE_SEC", "300"))
+DEFAULT_MAX_IDLE_SEC = int(os.environ.get("ORCA_COMPACT_MAX_IDLE_SEC", "3600"))
+COMPACT_TIMEOUT_SEC = int(os.environ.get("ORCA_COMPACT_TIMEOUT_SEC", "240"))
+
+ARCHIVED_PBTXT_RE = re.compile(r"\barchived\s*:\s*true\b", re.IGNORECASE)
+DONE_STATES = {"done", "idle", "ready", "settled"}
+
+
+def find_orca_bin() -> str:
+    env_bin = os.environ.get("ORCA_BIN")
+    if env_bin and os.path.exists(env_bin):
+        return env_bin
+    found = shutil.which("orca")
+    if found:
+        return found
+    for cand in (
+        "/opt/homebrew/bin/orca",
+        "/usr/local/bin/orca",
+        str(HOME / ".local/bin/orca"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return "orca"
+
+
+def default_orca_db() -> Path:
+    env_db = os.environ.get("ORCA_SESSION_DB")
+    if env_db:
+        return Path(env_db).expanduser()
+    if sys.platform == "darwin":
+        return HOME / "Library/Application Support/orca/agent-session-domain.db"
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+    return xdg_config / "orca/agent-session-domain.db"
+
+
+ORCA_BIN = find_orca_bin()
+ORCA_DB = default_orca_db()
+
+
+def log(msg: str) -> None:
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def load_state() -> dict:
+    if not STATE_FILE.exists():
+        return {"version": 1, "compacted": {}}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("compacted"), dict):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "compacted": {}}
+
+
+def save_state(state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    compacted = state.get("compacted", {})
+    if len(compacted) > 200:
+        items = sorted(
+            compacted.items(),
+            key=lambda kv: kv[1].get("attemptedAt", 0),
+            reverse=True,
+        )[:200]
+        state["compacted"] = dict(items)
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def is_archived(app_root: Path, cid: str) -> bool:
+    pbtxt = app_root / "annotations" / f"{cid}.pbtxt"
+    if not pbtxt.is_file():
+        return False
+    try:
+        return bool(ARCHIVED_PBTXT_RE.search(pbtxt.read_text(encoding="utf-8", errors="replace")))
+    except OSError:
+        return False
+
+
+def inspect_transcript(transcript_path: Path) -> dict:
+    """Read tail of transcript.jsonl to get latest context tokens and compaction status."""
+    info = {
+        "usedTokens": 0,
+        "alreadyCompacted": False,
+        "lastStepIndex": -1,
+    }
+    if not transcript_path.is_file():
+        return info
+
+    try:
+        size = transcript_path.stat().st_size
+        read_len = min(size, 262144)
+        with transcript_path.open("rb") as f:
+            if size > read_len:
+                f.seek(size - read_len)
+                f.readline()
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return info
+
+    last_meaningful_type = None
+    last_user_text = ""
+
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        step_idx = row.get("step_index")
+        if isinstance(step_idx, int) and step_idx > info["lastStepIndex"]:
+            info["lastStepIndex"] = step_idx
+
+        rtype = row.get("type")
+        if last_meaningful_type is None and rtype in ("CHECKPOINT", "PLANNER_RESPONSE", "USER_INPUT"):
+            last_meaningful_type = rtype
+
+        if rtype == "USER_INPUT" and not last_user_text:
+            content = row.get("content") or ""
+            m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL)
+            last_user_text = (m.group(1) if m else content).strip().lower()
+
+        if rtype == "PLANNER_RESPONSE" and info["usedTokens"] == 0:
+            inp = int(row.get("input_tokens") or 0)
+            cache = int(row.get("cache_read_tokens") or 0)
+            if inp + cache > 0:
+                info["usedTokens"] = inp + cache
+
+        if info["usedTokens"] > 0 and last_meaningful_type is not None and last_user_text:
+            break
+
+    if last_meaningful_type == "CHECKPOINT":
+        info["alreadyCompacted"] = True
+    elif last_user_text == "/compact" or last_user_text.startswith("/compact "):
+        info["alreadyCompacted"] = True
+
+    return info
+
+
+def resolve_transcript_path(
+    account_home: Path,
+    native_id: str,
+    preferred_app_dir: str | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Locate native transcript.jsonl and its app_root across Antigravity app dirs."""
+    app_dirs: list[str] = []
+    if preferred_app_dir:
+        app_dirs.append(preferred_app_dir)
+    for d in ("antigravity", "antigravity-cli"):
+        if d not in app_dirs:
+            app_dirs.append(d)
+
+    for d in app_dirs:
+        app_root = account_home / d
+        tp = app_root / "brain" / native_id / ".system_generated" / "logs" / "transcript.jsonl"
+        if tp.is_file():
+            return app_root, tp
+    return None, None
+
+
+def is_native_summary_idle(app_root: Path, cid: str) -> tuple[bool, str]:
+    """Double-check native Antigravity summary DB when present."""
+    summary_db = app_root / "conversation_summaries.db"
+    if not summary_db.is_file():
+        return True, ""
+    try:
+        con = sqlite3.connect(f"file:{summary_db}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = con.execute(
+                "SELECT status, not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return True, ""
+
+    if not row:
+        return True, ""
+    status, not_idle, killed = row
+    if killed:
+        return False, "native session killed"
+    if status != "CASCADE_RUN_STATUS_IDLE" or not_idle:
+        return False, f"native status={status} not_fully_idle={not_idle}"
+    return True, ""
+
+
+def list_orca_antigravity_agents(verbose: bool) -> list[dict]:
+    try:
+        proc = subprocess.run(
+            [ORCA_BIN, "agent", "list", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except Exception as exc:
+        if verbose:
+            log(f"orca agent list failed: {exc}")
+        return []
+
+    if proc.returncode != 0 or not proc.stdout.strip():
+        if verbose:
+            err = (proc.stderr or proc.stdout or "").strip()[:200]
+            log(f"orca runtime unavailable (rc={proc.returncode}): {err}")
+        return []
+
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        if verbose:
+            log(f"invalid JSON from orca agent list: {exc}")
+        return []
+
+    if not data.get("ok"):
+        return []
+    agents = (data.get("result") or {}).get("agents") or []
+    return [a for a in agents if a.get("agent") == "antigravity"]
+
+
+def lookup_session_mapping(con: sqlite3.Connection, orca_session_id: str) -> tuple[str | None, Path]:
+    """Return (native_conversation_id, account_home_path) from Orca's session DB."""
+    row = con.execute(
+        "SELECT record_json FROM agent_session_records WHERE session_id = ?",
+        (orca_session_id,),
+    ).fetchone()
+    if not row or not row[0]:
+        return None, HOME / ".gemini"
+
+    try:
+        rec = json.loads(row[0])
+    except json.JSONDecodeError:
+        return None, HOME / ".gemini"
+
+    account_home_raw = ((rec.get("accountHome") or {}).get("path")) or str(HOME / ".gemini")
+    account_home = Path(account_home_raw).expanduser()
+
+    chain = rec.get("providerHandleChain") or []
+    native_id = None
+    for entry in reversed(chain):
+        handle = entry.get("handle") or {}
+        if handle.get("nativeId"):
+            native_id = str(handle["nativeId"])
+            break
+
+    return native_id, account_home
+
+
+def find_orca_session_by_native_id(con: sqlite3.Connection, native_cid: str) -> str | None:
+    """Reverse-lookup orcaSessionId from Antigravity conversationId for --stop-hook."""
+    rows = con.execute(
+        "SELECT session_id, record_json FROM agent_session_records WHERE record_json LIKE ?",
+        (f"%{native_cid}%",),
+    ).fetchall()
+    for session_id, raw in rows:
+        try:
+            rec = json.loads(raw)
+        except Exception:
+            continue
+        if rec.get("provider") != "antigravity":
+            continue
+        for entry in reversed(rec.get("providerHandleChain") or []):
+            if ((entry.get("handle") or {}).get("nativeId")) == native_cid:
+                return str(session_id)
+    return None
+
+
+def fetch_candidates(
+    agents: list[dict],
+    con: sqlite3.Connection,
+    min_tokens: int,
+    immediate_tokens: int,
+    min_idle_sec: int,
+    max_idle_sec: int,
+    now_ts: float,
+    only_session: str | None,
+    preferred_app_dir: str | None,
+    verbose: bool,
+) -> list[dict]:
+    candidates = []
+    for agent in agents:
+        sid = agent.get("orcaSessionId")
+        if not sid:
+            continue
+        if only_session and sid != only_session:
+            continue
+
+        title = agent.get("title") or agent.get("workspace") or sid[:12]
+        kind = agent.get("kind")
+        state = str(agent.get("state") or "").lower()
+
+        if kind != "chat":
+            if verbose:
+                log(f"skip {sid[:12]} ({title!r}): kind={kind} (only chat supported)")
+            continue
+        if state not in DONE_STATES:
+            if verbose:
+                log(f"skip {sid[:12]} ({title!r}): state={state}")
+            continue
+
+        native_id, account_home = lookup_session_mapping(con, sid)
+        if not native_id:
+            if verbose:
+                log(f"skip {sid[:12]} ({title!r}): no nativeId in Orca DB")
+            continue
+
+        app_root, transcript_path = resolve_transcript_path(account_home, native_id, preferred_app_dir)
+        if not app_root or not transcript_path:
+            if verbose:
+                log(f"skip {sid[:12]} ({title!r}): transcript not found for nativeId={native_id[:12]}")
+            continue
+
+        tinfo = inspect_transcript(transcript_path)
+        used_tokens = tinfo["usedTokens"]
+        if used_tokens < min_tokens:
+            continue
+
+        updated_ms = agent.get("updatedAt")
+        activity_ts = (float(updated_ms) / 1000.0) if updated_ms else transcript_path.stat().st_mtime
+        idle_sec = max(0.0, now_ts - activity_ts)
+
+        if not only_session and max_idle_sec > 0 and idle_sec > max_idle_sec:
+            if verbose:
+                log(f"skip {sid[:12]} ({title!r}): idle {idle_sec/60:.1f}m > max {max_idle_sec/60:.1f}m")
+            continue
+
+        is_immediate = immediate_tokens > 0 and used_tokens >= immediate_tokens
+        reason = None
+
+        native_ok, native_reason = is_native_summary_idle(app_root, native_id)
+        if not native_ok:
+            reason = native_reason
+        elif tinfo["alreadyCompacted"]:
+            reason = "already compacted"
+        elif is_archived(app_root, native_id):
+            reason = "archived"
+        elif not only_session and not is_immediate and idle_sec < min_idle_sec:
+            reason = f"idle {idle_sec/60:.1f}m < {min_idle_sec/60:.1f}m"
+
+        if reason:
+            if verbose:
+                log(f"skip {sid[:12]} ({title!r}, {used_tokens:,} tok): {reason}")
+            continue
+
+        candidates.append(
+            {
+                "orcaSessionId": sid,
+                "nativeId": native_id,
+                "title": title,
+                "stepIndex": tinfo["lastStepIndex"],
+                "usedTokens": used_tokens,
+                "idleSec": idle_sec,
+                "transcriptPath": transcript_path,
+            }
+        )
+    return candidates
+
+
+def extract_request_id(obj: dict) -> str | None:
+    res = obj.get("result") if isinstance(obj.get("result"), dict) else obj
+    for key in ("requestId", "request_id", "id"):
+        val = res.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def run_orca_compact(orca_session_id: str) -> tuple[bool, str]:
+    """Send `/compact` through Orca's queued `agent send` and wait for completion."""
+    try:
+        send_proc = subprocess.run(
+            [ORCA_BIN, "agent", "send", orca_session_id, "/compact", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except Exception as exc:
+        return False, f"orca agent send error: {exc}"
+
+    if send_proc.returncode != 0:
+        err = (send_proc.stderr or send_proc.stdout or "").strip()[:300]
+        return False, f"orca agent send rc={send_proc.returncode}: {err}"
+
+    try:
+        send_json = json.loads(send_proc.stdout)
+    except json.JSONDecodeError:
+        return False, f"invalid JSON from orca agent send: {send_proc.stdout[:200]}"
+
+    if not send_json.get("ok"):
+        return False, f"orca agent send rejected: {json.dumps(send_json)[:250]}"
+
+    req_id = extract_request_id(send_json)
+    if not req_id:
+        return True, f"sent without requestId: {send_proc.stdout[:200]}"
+
+    wait_timeout = max(30, min(600, COMPACT_TIMEOUT_SEC))
+    try:
+        wait_proc = subprocess.run(
+            [ORCA_BIN, "agent", "wait", req_id, "--timeout", str(wait_timeout), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=wait_timeout + 15,
+            check=False,
+        )
+    except Exception as exc:
+        return False, f"orca agent wait error: {exc}"
+
+    if wait_proc.returncode != 0:
+        err = (wait_proc.stderr or wait_proc.stdout or "").strip()[:300]
+        return False, f"orca agent wait rc={wait_proc.returncode}: {err}"
+
+    return True, (wait_proc.stdout or "").strip()[:200]
+
+
+def schedule_delayed_compact(orca_session_id: str, immediate_tokens: int) -> None:
+    script = str(Path(__file__).resolve())
+    args = [
+        script,
+        "--session",
+        orca_session_id,
+        "--min-tokens",
+        str(immediate_tokens),
+    ]
+    subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys, time; time.sleep(3); subprocess.run(sys.argv[1:], check=False)",
+            *args,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+
+def handle_stop_hook(immediate_tokens: int) -> int:
+    """Fast Antigravity Stop hook for Orca-managed sessions."""
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        print("{}")
+        return 0
+
+    cid = payload.get("conversationId")
+    last_input = (payload.get("lastUserInput") or "").strip().lower()
+    if (
+        not cid
+        or immediate_tokens <= 0
+        or last_input == "/compact"
+        or last_input.startswith("/compact ")
+        or not ORCA_DB.is_file()
+    ):
+        print("{}")
+        return 0
+
+    tp_raw = payload.get("transcriptPath")
+    transcript_path = Path(tp_raw) if isinstance(tp_raw, str) and tp_raw else None
+    if not transcript_path or not transcript_path.is_file():
+        _, transcript_path = resolve_transcript_path(HOME / ".gemini", cid)
+    if not transcript_path:
+        print("{}")
+        return 0
+
+    tinfo = inspect_transcript(transcript_path)
+    if tinfo["usedTokens"] >= immediate_tokens and not tinfo["alreadyCompacted"]:
+        try:
+            con = sqlite3.connect(f"file:{ORCA_DB}?mode=ro", uri=True, timeout=2.0)
+            try:
+                orca_sid = find_orca_session_by_native_id(con, cid)
+            finally:
+                con.close()
+            if orca_sid:
+                schedule_delayed_compact(orca_sid, immediate_tokens)
+        except Exception:
+            pass
+
+    print("{}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Idle/high-context compaction for Orca-managed Antigravity")
+    parser.add_argument("--dry-run", action="store_true", help="Inspect only, do not compact")
+    parser.add_argument("--verbose", "-v", action="store_true", help="Log skipped conversations")
+    parser.add_argument("--session", help="Target a specific Orca session ID (bypasses idle time window)")
+    parser.add_argument("--stop-hook", action="store_true", help="Run as Antigravity Stop hook")
+    parser.add_argument("--app-data-dir", default=None, help="Preferred Antigravity app data dir name")
+    parser.add_argument("--min-tokens", type=int, default=DEFAULT_MIN_TOKENS)
+    parser.add_argument("--immediate-tokens", type=int, default=DEFAULT_IMMEDIATE_TOKENS)
+    parser.add_argument("--min-idle", type=int, default=DEFAULT_MIN_IDLE_SEC)
+    parser.add_argument("--max-idle", type=int, default=DEFAULT_MAX_IDLE_SEC)
+    args = parser.parse_args()
+
+    if args.stop_hook:
+        return handle_stop_hook(args.immediate_tokens)
+
+    if not ORCA_DB.is_file():
+        if args.verbose:
+            log(f"Orca session db not found: {ORCA_DB}")
+        return 0
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fd = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if args.verbose:
+            log("another instance is already running, exiting")
+        return 0
+
+    try:
+        agents = list_orca_antigravity_agents(args.verbose)
+        if not agents:
+            if args.verbose:
+                log("no open Orca antigravity sessions found")
+            return 0
+
+        now_ts = time.time()
+        state = load_state()
+        compacted_map = state.setdefault("compacted", {})
+
+        con = sqlite3.connect(f"file:{ORCA_DB}?mode=ro", uri=True, timeout=5.0)
+        try:
+            candidates = fetch_candidates(
+                agents=agents,
+                con=con,
+                min_tokens=args.min_tokens,
+                immediate_tokens=args.immediate_tokens,
+                min_idle_sec=args.min_idle,
+                max_idle_sec=args.max_idle,
+                now_ts=now_ts,
+                only_session=args.session,
+                preferred_app_dir=args.app_data_dir,
+                verbose=args.verbose,
+            )
+        finally:
+            con.close()
+
+        if not candidates:
+            if args.verbose:
+                log("no eligible Orca Antigravity sessions to compact")
+            return 0
+
+        for cand in candidates:
+            sid = cand["orcaSessionId"]
+            prev = compacted_map.get(sid)
+            if prev and prev.get("stepIndex") == cand["stepIndex"]:
+                if args.verbose:
+                    log(f"skip {sid[:12]} ({cand['title']!r}): already attempted at step {cand['stepIndex']}")
+                continue
+
+            if args.dry_run:
+                log(
+                    f"[dry-run] would compact {sid} ({cand['title']!r}, native={cand['nativeId'][:12]}): "
+                    f"{cand['usedTokens']:,} tok, idle {cand['idleSec']/60:.1f}m, step={cand['stepIndex']}"
+                )
+                continue
+
+            compacted_map[sid] = {
+                "nativeId": cand["nativeId"],
+                "stepIndex": cand["stepIndex"],
+                "attemptedAt": int(time.time()),
+                "tokensBefore": cand["usedTokens"],
+                "status": "started",
+            }
+            save_state(state)
+
+            log(
+                f"compacting {sid} ({cand['title']!r}): "
+                f"{cand['usedTokens']:,} tok, idle {cand['idleSec']/60:.1f}m"
+            )
+            ok, detail = run_orca_compact(sid)
+            post_info = inspect_transcript(cand["transcriptPath"])
+            verified = ok and post_info["alreadyCompacted"]
+
+            compacted_map[sid].update(
+                {
+                    "status": "ok" if verified else ("warn_no_checkpoint" if ok else "error"),
+                    "detail": detail,
+                    "finishedAt": int(time.time()),
+                }
+            )
+            save_state(state)
+
+            if verified:
+                log(f"compacted {sid} ({cand['title']!r}): checkpoint created")
+            else:
+                log(f"compaction issue on {sid} ({cand['title']!r}): ok={ok} detail={detail}")
+
+        return 0
+    finally:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        lock_fd.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

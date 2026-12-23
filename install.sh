@@ -12,6 +12,11 @@ HOOKS_FILE="${GEMINI_CONFIG}/hooks.json"
 RULES_FILE="${GEMINI_CONFIG}/GEMINI.md"
 T3_USERDATA="${HOME}/.t3/userdata"
 OS_NAME="$(uname -s)"
+if [ "$OS_NAME" = "Darwin" ]; then
+  ORCA_DB="${HOME}/Library/Application Support/orca/agent-session-domain.db"
+else
+  ORCA_DB="${XDG_CONFIG_HOME:-${HOME}/.config}/orca/agent-session-domain.db"
+fi
 
 DRY_RUN=0
 UNINSTALL=0
@@ -19,7 +24,7 @@ STATUS=0
 NO_SCHEDULER=0
 NO_HOOKS=0
 NO_RULES=0
-T3_MODE="auto" # auto | standalone | with-t3
+BACKEND_MODE="auto" # auto | standalone | with-t3 | with-orca
 
 for arg in "$@"; do
   case "$arg" in
@@ -29,8 +34,9 @@ for arg in "$@"; do
     --no-systemd|--no-scheduler) NO_SCHEDULER=1 ;;
     --no-hooks) NO_HOOKS=1 ;;
     --no-rules) NO_RULES=1 ;;
-    --standalone|--core-only) T3_MODE="standalone" ;;
-    --with-t3) T3_MODE="with-t3" ;;
+    --standalone|--core-only) BACKEND_MODE="standalone" ;;
+    --with-t3) BACKEND_MODE="with-t3" ;;
+    --with-orca) BACKEND_MODE="with-orca" ;;
     -h|--help)
       cat <<'EOF'
 Usage: ./install.sh [options]
@@ -38,7 +44,8 @@ Usage: ./install.sh [options]
 Options:
   --status        Check installed scripts, hooks, rules, caveman, scheduler, and T3 sync
   --dry-run       Print planned actions without changing files
-  --standalone    Install standalone Antigravity backend (agy-idle-compact, no T3)
+  --standalone    Install standalone Antigravity backend (agy-idle-compact, no T3/Orca)
+  --with-orca     Force Orca backend (orca-antigravity-idle-compact)
   --with-t3       Force T3 Code backend (t3-antigravity-idle-compact + instance sync)
   --no-scheduler  Skip systemd (Linux) / launchd (macOS) timer setup (alias: --no-systemd)
   --no-hooks      Skip merging entries into ~/.gemini/config/hooks.json
@@ -66,7 +73,7 @@ if [ "$STATUS" -eq 1 ]; then
   echo "antigravity-kit status (${OS_NAME})"
   echo ""
   echo "Binaries (${BIN_DIR}):"
-  for b in agy-hook agy-idle-compact t3-antigravity-idle-compact t3-antigravity-sync-instances; do
+  for b in agy-hook agy-idle-compact orca-antigravity-idle-compact t3-antigravity-idle-compact t3-antigravity-sync-instances; do
     if [ -x "${BIN_DIR}/${b}" ]; then
       echo "  [ok] ${b}"
     else
@@ -85,7 +92,7 @@ try:
 except Exception as exc:
     print(f"  [ERR] invalid JSON: {exc}")
     sys.exit(1)
-for k in ("agy-superpowers", "agy-high-context-compact", "t3-high-context-compact"):
+for k in ("agy-superpowers", "agy-high-context-compact", "orca-high-context-compact", "t3-high-context-compact"):
     mark = "ok" if k in data else "--"
     print(f"  [{mark}] {k}")
 PY
@@ -119,7 +126,7 @@ PY
       echo "  [--] launchd plist not installed"
     fi
   elif command -v systemctl >/dev/null 2>&1; then
-    for unit in t3-antigravity-idle-compact.timer agy-idle-compact.timer; do
+    for unit in t3-antigravity-idle-compact.timer orca-antigravity-idle-compact.timer agy-idle-compact.timer; do
       state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
       if [ "$state" = "active" ]; then
         echo "  [ok] ${unit} (active)"
@@ -163,16 +170,20 @@ if [ "$UNINSTALL" -eq 1 ]; then
       fi
     elif command -v systemctl >/dev/null 2>&1; then
       run systemctl --user disable --now t3-antigravity-idle-compact.timer 2>/dev/null || true
+      run systemctl --user disable --now orca-antigravity-idle-compact.timer 2>/dev/null || true
       run systemctl --user disable --now agy-idle-compact.timer 2>/dev/null || true
     fi
   fi
   for f in \
     "${SYSTEMD_DIR}/t3-antigravity-idle-compact.service" \
     "${SYSTEMD_DIR}/t3-antigravity-idle-compact.timer" \
+    "${SYSTEMD_DIR}/orca-antigravity-idle-compact.service" \
+    "${SYSTEMD_DIR}/orca-antigravity-idle-compact.timer" \
     "${SYSTEMD_DIR}/agy-idle-compact.service" \
     "${SYSTEMD_DIR}/agy-idle-compact.timer" \
     "${BIN_DIR}/agy-hook" \
     "${BIN_DIR}/agy-idle-compact" \
+    "${BIN_DIR}/orca-antigravity-idle-compact" \
     "${BIN_DIR}/t3-antigravity-idle-compact" \
     "${BIN_DIR}/t3-antigravity-sync-instances"; do
     if [ -e "$f" ] || [ -L "$f" ]; then
@@ -188,7 +199,7 @@ import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 data = json.loads(p.read_text(encoding="utf-8"))
 changed = False
-for k in ("agy-superpowers", "agy-high-context-compact", "t3-high-context-compact"):
+for k in ("agy-superpowers", "agy-high-context-compact", "orca-high-context-compact", "t3-high-context-compact"):
     if k in data:
         del data[k]
         changed = True
@@ -205,17 +216,23 @@ PY
   exit 0
 fi
 
-WITH_T3=0
-if [ "$T3_MODE" = "with-t3" ]; then
-  WITH_T3=1
-elif [ "$T3_MODE" = "auto" ]; then
+BACKEND="standalone"
+if [ "$BACKEND_MODE" = "with-t3" ]; then
+  BACKEND="with-t3"
+elif [ "$BACKEND_MODE" = "with-orca" ]; then
+  BACKEND="with-orca"
+elif [ "$BACKEND_MODE" = "auto" ]; then
   if [ -f "${T3_USERDATA}/statev2.sqlite" ] || [ -d "${T3_USERDATA}/providers/antigravity" ]; then
-    WITH_T3=1
+    BACKEND="with-t3"
+  elif [ -f "$ORCA_DB" ] && (command -v orca >/dev/null 2>&1 || [ -x /opt/homebrew/bin/orca ]); then
+    BACKEND="with-orca"
   fi
 fi
 
-if [ "$WITH_T3" -eq 1 ]; then
+if [ "$BACKEND" = "with-t3" ]; then
   echo "Mode: Antigravity + T3 Code backend"
+elif [ "$BACKEND" = "with-orca" ]; then
+  echo "Mode: Antigravity + Orca backend (queued orca agent send)"
 else
   echo "Mode: Standalone Antigravity backend (native store + agy acp)"
 fi
@@ -223,9 +240,11 @@ fi
 run mkdir -p "$BIN_DIR"
 run install -m 0755 "${REPO_DIR}/bin/agy-hook" "${BIN_DIR}/agy-hook"
 
-if [ "$WITH_T3" -eq 1 ]; then
+if [ "$BACKEND" = "with-t3" ]; then
   run install -m 0755 "${REPO_DIR}/bin/t3-antigravity-idle-compact" "${BIN_DIR}/t3-antigravity-idle-compact"
   run install -m 0755 "${REPO_DIR}/bin/t3-antigravity-sync-instances" "${BIN_DIR}/t3-antigravity-sync-instances"
+elif [ "$BACKEND" = "with-orca" ]; then
+  run install -m 0755 "${REPO_DIR}/bin/orca-antigravity-idle-compact" "${BIN_DIR}/orca-antigravity-idle-compact"
 else
   run install -m 0755 "${REPO_DIR}/bin/agy-idle-compact" "${BIN_DIR}/agy-idle-compact"
 fi
@@ -233,14 +252,14 @@ fi
 if [ "$NO_HOOKS" -eq 0 ]; then
   run mkdir -p "$GEMINI_CONFIG"
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[dry-run] merge hooks into ${HOOKS_FILE} (with_t3=${WITH_T3})"
+    echo "[dry-run] merge hooks into ${HOOKS_FILE} (backend=${BACKEND})"
   else
-    python3 - "$HOOKS_FILE" "$BIN_DIR" "$WITH_T3" <<'PY'
+    python3 - "$HOOKS_FILE" "$BIN_DIR" "$BACKEND" <<'PY'
 import json, pathlib, shutil, sys, time
 
 hooks_path = pathlib.Path(sys.argv[1])
 bin_dir = pathlib.Path(sys.argv[2])
-with_t3 = sys.argv[3] == "1"
+backend = sys.argv[3]
 
 if hooks_path.is_file():
     backup = hooks_path.with_name(f"hooks.json.bak-{time.strftime('%Y%m%d-%H%M%S')}")
@@ -271,8 +290,10 @@ data["agy-superpowers"] = {
     ],
 }
 
-if with_t3:
-    data.pop("agy-high-context-compact", None)
+data.pop("agy-high-context-compact", None)
+data.pop("orca-high-context-compact", None)
+data.pop("t3-high-context-compact", None)
+if backend == "with-t3":
     data["t3-high-context-compact"] = {
         "Stop": [
             {
@@ -282,8 +303,17 @@ if with_t3:
             }
         ]
     }
+elif backend == "with-orca":
+    data["orca-high-context-compact"] = {
+        "Stop": [
+            {
+                "type": "command",
+                "command": f"{bin_dir}/orca-antigravity-idle-compact --stop-hook",
+                "timeout": 5,
+            }
+        ]
+    }
 else:
-    data.pop("t3-high-context-compact", None)
     data["agy-high-context-compact"] = {
         "Stop": [
             {
@@ -331,19 +361,27 @@ if [ "$NO_SCHEDULER" -eq 0 ]; then
   if [ "$OS_NAME" = "Darwin" ]; then
     run mkdir -p "$LAUNCHD_DIR" "${HOME}/Library/Logs"
     if [ "$DRY_RUN" -eq 1 ]; then
-      echo "[dry-run] render and load launchd agent ${LAUNCHD_PLIST} (with_t3=${WITH_T3})"
+      echo "[dry-run] render and load launchd agent ${LAUNCHD_PLIST} (backend=${BACKEND})"
     else
-      python3 - "${REPO_DIR}/launchd/com.antigravitykit.idle-compact.plist.tmpl" "$LAUNCHD_PLIST" "$LAUNCHD_LABEL" "$BIN_DIR" "$HOME" "$WITH_T3" <<'PY'
+      python3 - "${REPO_DIR}/launchd/com.antigravitykit.idle-compact.plist.tmpl" "$LAUNCHD_PLIST" "$LAUNCHD_LABEL" "$BIN_DIR" "$HOME" "$BACKEND" <<'PY'
 import pathlib, sys
 
-tmpl_path, out_path, label, bin_dir, home, with_t3 = sys.argv[1:]
+tmpl_path, out_path, label, bin_dir, home, backend = sys.argv[1:]
 tmpl = pathlib.Path(tmpl_path).read_text(encoding="utf-8")
-if with_t3 == "1":
+if backend == "with-t3":
     exec_path = f"{bin_dir}/t3-antigravity-idle-compact"
     envs = [
         ("IDLE_COMPACT_MIN_TOKENS", "80000"),
         ("IDLE_COMPACT_IMMEDIATE_TOKENS", "175000"),
         ("IDLE_COMPACT_MIN_IDLE_SEC", "300"),
+    ]
+elif backend == "with-orca":
+    exec_path = f"{bin_dir}/orca-antigravity-idle-compact"
+    envs = [
+        ("ORCA_COMPACT_MIN_TOKENS", "80000"),
+        ("ORCA_COMPACT_IMMEDIATE_TOKENS", "175000"),
+        ("ORCA_COMPACT_MIN_IDLE_SEC", "300"),
+        ("ORCA_COMPACT_MAX_IDLE_SEC", "3600"),
     ]
 else:
     exec_path = f"{bin_dir}/agy-idle-compact"
@@ -372,11 +410,16 @@ PY
     fi
   elif command -v systemctl >/dev/null 2>&1; then
     run mkdir -p "$SYSTEMD_DIR"
-    if [ "$WITH_T3" -eq 1 ]; then
+    if [ "$BACKEND" = "with-t3" ]; then
       run install -m 0644 "${REPO_DIR}/systemd/t3-antigravity-idle-compact.service" "${SYSTEMD_DIR}/t3-antigravity-idle-compact.service"
       run install -m 0644 "${REPO_DIR}/systemd/t3-antigravity-idle-compact.timer" "${SYSTEMD_DIR}/t3-antigravity-idle-compact.timer"
       run systemctl --user daemon-reload
       run systemctl --user enable --now t3-antigravity-idle-compact.timer
+    elif [ "$BACKEND" = "with-orca" ]; then
+      run install -m 0644 "${REPO_DIR}/systemd/orca-antigravity-idle-compact.service" "${SYSTEMD_DIR}/orca-antigravity-idle-compact.service"
+      run install -m 0644 "${REPO_DIR}/systemd/orca-antigravity-idle-compact.timer" "${SYSTEMD_DIR}/orca-antigravity-idle-compact.timer"
+      run systemctl --user daemon-reload
+      run systemctl --user enable --now orca-antigravity-idle-compact.timer
     else
       run install -m 0644 "${REPO_DIR}/systemd/agy-idle-compact.service" "${SYSTEMD_DIR}/agy-idle-compact.service"
       run install -m 0644 "${REPO_DIR}/systemd/agy-idle-compact.timer" "${SYSTEMD_DIR}/agy-idle-compact.timer"
@@ -386,7 +429,7 @@ PY
   fi
 fi
 
-if [ "$WITH_T3" -eq 1 ]; then
+if [ "$BACKEND" = "with-t3" ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     "${REPO_DIR}/bin/t3-antigravity-sync-instances" --dry-run
   else
