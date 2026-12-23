@@ -189,6 +189,7 @@ def resolve_transcript_path(
     account_home: Path,
     native_id: str,
     preferred_app_dir: str | None = None,
+    agy_sessions_dir: Path | None = None,
 ) -> tuple[Path | None, Path | None]:
     """Locate native transcript.jsonl and its app_root across Antigravity app dirs."""
     app_dirs: list[str] = []
@@ -198,11 +199,25 @@ def resolve_transcript_path(
         if d not in app_dirs:
             app_dirs.append(d)
 
+    rel_transcript = Path("brain") / native_id / ".system_generated" / "logs" / "transcript.jsonl"
     for d in app_dirs:
         app_root = account_home / d
-        tp = app_root / "brain" / native_id / ".system_generated" / "logs" / "transcript.jsonl"
+        tp = app_root / rel_transcript
         if tp.is_file():
             return app_root, tp
+
+    sessions_root = agy_sessions_dir if agy_sessions_dir is not None else (ORCA_DB.parent / "agy-sessions")
+    if sessions_root.is_dir():
+        try:
+            session_dirs = sorted(sessions_root.iterdir())
+        except OSError:
+            session_dirs = []
+        for app_root in session_dirs:
+            if not app_root.is_dir():
+                continue
+            tp = app_root / rel_transcript
+            if tp.is_file():
+                return app_root, tp
     return None, None
 
 

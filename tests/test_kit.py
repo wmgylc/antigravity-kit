@@ -13,6 +13,7 @@ import unittest
 REPO = pathlib.Path(__file__).resolve().parent.parent
 BIN_HOOK = REPO / "bin" / "agy-hook"
 BIN_AGY_COMPACT = REPO / "bin" / "agy-idle-compact"
+BIN_ORCA_COMPACT = REPO / "bin" / "orca-antigravity-idle-compact"
 BIN_COMPACT = REPO / "bin" / "t3-antigravity-idle-compact"
 BIN_SYNC = REPO / "bin" / "t3-antigravity-sync-instances"
 
@@ -326,6 +327,26 @@ class TestInstallerAndTemplates(unittest.TestCase):
             self.assertIn("[ok] Work Efficiently present", st.stdout)
             subprocess.run(["bash", str(REPO / "install.sh"), "--uninstall", "--no-scheduler"], env=env, check=True, capture_output=True)
             self.assertFalse((pathlib.Path(fake_home) / ".local/bin/agy-hook").exists())
+
+
+class TestOrcaIdleCompact(unittest.TestCase):
+    def test_resolve_transcript_in_orca_agy_sessions(self):
+        mod = load_module("orca_idle_compact", BIN_ORCA_COMPACT)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            account_home = tmp_path / ".gemini"
+            agy_sessions = tmp_path / "orca" / "agy-sessions"
+            native_id = "1ecfbf1e-ede9-4ff5-9f13-1899a6a706f3"
+            session_root = agy_sessions / "3b82c2d60a4658645a4d92966f90cf06"
+            tp = session_root / "brain" / native_id / ".system_generated" / "logs" / "transcript.jsonl"
+            tp.parent.mkdir(parents=True)
+            tp.write_text('{"step_index":0}\n', encoding="utf-8")
+
+            app_root, found = mod.resolve_transcript_path(
+                account_home, native_id, agy_sessions_dir=agy_sessions
+            )
+            self.assertEqual(app_root, session_root)
+            self.assertEqual(found, tp)
 
 
 if __name__ == "__main__":
