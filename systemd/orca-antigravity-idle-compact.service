@@ -6,6 +6,6 @@ ConditionPathExists=%h/.config/orca/agent-session-domain.db
 Type=oneshot
 ExecStart=%h/.local/bin/orca-antigravity-idle-compact --verbose
 Environment=ORCA_COMPACT_MIN_TOKENS=80000
-Environment=ORCA_COMPACT_IMMEDIATE_TOKENS=175000
+Environment=ORCA_COMPACT_IMMEDIATE_TOKENS=0
 Environment=ORCA_COMPACT_MIN_IDLE_SEC=300
 Environment=ORCA_COMPACT_MAX_IDLE_SEC=3600

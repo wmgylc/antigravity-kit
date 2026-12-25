@@ -43,7 +43,7 @@ LOCK_FILE = STATE_DIR / "lock"
 AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or str(HOME / ".local/bin/agy")
 
 DEFAULT_MIN_TOKENS = int(os.environ.get("AGY_COMPACT_MIN_TOKENS", "80000"))
-DEFAULT_IMMEDIATE_TOKENS = int(os.environ.get("AGY_COMPACT_IMMEDIATE_TOKENS", "175000"))
+DEFAULT_IMMEDIATE_TOKENS = int(os.environ.get("AGY_COMPACT_IMMEDIATE_TOKENS", "0"))
 DEFAULT_MIN_IDLE_SEC = int(os.environ.get("AGY_COMPACT_MIN_IDLE_SEC", "300"))
 DEFAULT_MAX_IDLE_SEC = int(os.environ.get("AGY_COMPACT_MAX_IDLE_SEC", "3600"))
 COMPACT_TIMEOUT_SEC = int(os.environ.get("AGY_COMPACT_TIMEOUT_SEC", "240"))

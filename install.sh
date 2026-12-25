@@ -372,14 +372,14 @@ if backend == "with-t3":
     exec_path = f"{bin_dir}/t3-antigravity-idle-compact"
     envs = [
         ("IDLE_COMPACT_MIN_TOKENS", "80000"),
-        ("IDLE_COMPACT_IMMEDIATE_TOKENS", "175000"),
+        ("IDLE_COMPACT_IMMEDIATE_TOKENS", "0"),
         ("IDLE_COMPACT_MIN_IDLE_SEC", "300"),
     ]
 elif backend == "with-orca":
     exec_path = f"{bin_dir}/orca-antigravity-idle-compact"
     envs = [
         ("ORCA_COMPACT_MIN_TOKENS", "80000"),
-        ("ORCA_COMPACT_IMMEDIATE_TOKENS", "175000"),
+        ("ORCA_COMPACT_IMMEDIATE_TOKENS", "0"),
         ("ORCA_COMPACT_MIN_IDLE_SEC", "300"),
         ("ORCA_COMPACT_MAX_IDLE_SEC", "3600"),
     ]
@@ -387,7 +387,7 @@ else:
     exec_path = f"{bin_dir}/agy-idle-compact"
     envs = [
         ("AGY_COMPACT_MIN_TOKENS", "80000"),
-        ("AGY_COMPACT_IMMEDIATE_TOKENS", "175000"),
+        ("AGY_COMPACT_IMMEDIATE_TOKENS", "0"),
         ("AGY_COMPACT_MIN_IDLE_SEC", "300"),
         ("AGY_COMPACT_MAX_IDLE_SEC", "3600"),
     ]

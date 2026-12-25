@@ -46,7 +46,7 @@ if not Path(T3_BIN).exists():
     T3_BIN = shutil.which("t3") or "t3"
 
 DEFAULT_MIN_TOKENS = int(os.environ.get("IDLE_COMPACT_MIN_TOKENS", "80000"))
-DEFAULT_IMMEDIATE_TOKENS = int(os.environ.get("IDLE_COMPACT_IMMEDIATE_TOKENS", "175000"))
+DEFAULT_IMMEDIATE_TOKENS = int(os.environ.get("IDLE_COMPACT_IMMEDIATE_TOKENS", "0"))
 DEFAULT_MIN_IDLE_SEC = int(os.environ.get("IDLE_COMPACT_MIN_IDLE_SEC", "300"))   # 5 min
 DEFAULT_MAX_IDLE_SEC = int(os.environ.get("IDLE_COMPACT_MAX_IDLE_SEC", "0"))     # 0 = disabled
 COMPACT_TIMEOUT_SEC = int(os.environ.get("IDLE_COMPACT_TIMEOUT_SEC", "240"))
